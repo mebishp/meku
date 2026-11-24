@@ -16,7 +16,7 @@ _Plan efficiently before writing app code. Research done by 4 subagents (feature
 - [x] Inventory Zed UX patterns (titlebar, tabs, palette+finder split, project panel, outline, theme, keymap, status, toasts)
 - [x] Freeze `mekuto` v0.1 definition: plain folder + `.md` files + `.meku/session.json` (sidecar only, portable, git-clean)
 - [x] Freeze GFM subset: headings, emphasis/strong/strike, lists, task lists, code fence/inline, tables, quote, hr, links/images, autolinks, raw-HTML passthrough (sanitized)
-- [x] Freeze explicit deferrals: wikilinks (dropped for good), embeds, backlinks, graph/canvas, tags pane, frontmatter UI, math, mermaid, vim, plugins/sync/publish, terminal/AI
+- [x] Freeze explicit deferrals: wikilinks (dropped for good), embeds, backlinks, graph/canvas, tags pane, frontmatter UI, mermaid, vim, plugins/sync/publish, terminal/AI
 - [ ] Write MVP acceptance criteria into `docs/acceptance.md` (12 criteria: open mekuto <1s/100 files, file ops, live-preview round-trip, tabs+dirty, Ctrl-P <100ms/1k files, search, palette, outline ≤200ms, status bar, settings persist, crash recovery ≤2s loss, GFM fixture zero panics)
 - [x] Freeze keymap defaults (Linux): `Ctrl-P` finder · `Ctrl-Shift-P` palette · `Ctrl-B` explorer · `Ctrl-,` settings · `Ctrl-N/W/T` note/close/tab · `Ctrl-S` save · `Ctrl-F` find · `Ctrl-E` edit/live/read cycle (Build 5) · `Ctrl+←/→` word jump · `Ctrl+Backspace/Delete` word delete · `Ctrl+Shift+Backspace` delete-line-start · `Ctrl+Home/End` doc ends · PageUp/Down · smart `Home` (Build 5.x) · `Alt+↑/↓` move line · `Ctrl+Shift+D/K` duplicate/delete line · `Ctrl+Enter/Shift+Enter` insert below/above · `Ctrl+J` join lines · `Ctrl+/` comment toggle in code (F3) · `Shift+Enter` soft break, fence-aware `Enter` continuation (F4)
 - [ ] Freeze `session.json` schema v1 (`version`, `active_tab`, `open_tabs[{path,cursor,scroll,pinned}]`, `explorer{expanded,auto_reveal}`) + corrupt-file rule (backup to `session.corrupt-<ts>.json`, start empty, never crash)
@@ -201,7 +201,7 @@ _Reconciled from the feature file (`live-markdown-editor-features.md`, editor sc
 - [x] Headings styled by level (H1–H6 scale), bold/italic/strike/code/links, HR, blockquote border, task checkboxes + clickable, images (Build 4/5)
 - [x] Code fences with syntax highlighting (5 langs; Build 5) — [ ] language label chips
 - [ ] Code block language selector · inline `==highlight==` spans
-- [ ] Inline math `$...$` / block `$$...$$` (defer — v0.1 deferral list)
+- [x] Inline math `$...$` / block `$$...$$` — native rendering and optional formula maker (Section 18)
 - [ ] Mermaid (optional, defer)
 - [ ] Tables as grids (Build 6/13)
 - [ ] Footnotes with click preview; comments `%%…%%` hidden; emoji shortcodes (defer)
@@ -416,3 +416,10 @@ _Decisions (user): several theme presets · tables as grids · callouts + code-b
 - [x] Add Iconoir icons to every title-bar document-menu item, with the current view's checkmark on the right; vendor the shortcuts glyph through the existing icon generator.
 - [x] Keep `=`, `==`, and unfinished highlights visible in callouts instead of letting setext-underline parsing hide them.
 - [x] Verify: 360 workspace tests pass (3 ignored), including all-tab visibility/uniform resizing, compact hover-close without layout shifts, current-tab navigation with unsaved edits, blank-line geometry, image-position/undo/paste/composition, and callout regressions. Cargo check, strict workspace Clippy, formatting, and diff checks pass; debug executable rebuilt. Inspect menu icons, image caret, and uniform tabs at wide and narrow sizes in an isolated preview.
+
+### 18. LaTeX rendering and formula maker (2026-11-24)
+
+- [x] Render `$…$` inline and standalone `$$…$$` equations in Live/Read; reveal editable source under the caret, and keep Edit mode literal. Closed display boundaries protect Markdown from TeX headings, pipes, emphasis and blank lines; code, HTML, links, images, prices and unfinished delimiters stay outside formula rendering.
+- [x] Add **LaTeX** and **LaTeX maker** to `/latex`: a source template or an optional builder with block/inline choices, fraction/power/root/sum/integral/matrix/Greek/quadratic templates, live preview, validation, Cancel/Esc, and Insert/Ctrl-or-Cmd+Enter. Add right-click **Insert → LaTeX maker…** and **Edit equation…**; preserve existing formula content, surrounding text and one-step undo.
+- [x] Keep native formula parse/layout and SVG generation in background tasks (two concurrent jobs); share the lazily initialized STIX math font, bound the cache to 64 formulas / 8 MB, and release evicted decoded images. Preserve incremental parsing for prose and closed formula-body edits; add **Render LaTeX equations** to Markdown settings. Use `latex-rust 2.1.1`, the newest release compatible with the workspace Rust 1.92 floor (3.0.3 requires 1.99; versions checked with `cargo search` and package metadata).
+- [x] Verify: 371 workspace tests pass (4 timing tests ignored), including isolation, parser range updates, templates, cache eviction, keyboard insertion, editing and undo. Cargo check, strict workspace Clippy, formatting and diff checks pass. Inspect equations and the maker on an isolated Xwayland display. Release typing benchmark on a 10k-line note: p95 **6.2 ms with equations**, **5.9 ms without**, run after compilation finished.

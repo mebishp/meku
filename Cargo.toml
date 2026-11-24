@@ -54,3 +54,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.memchr]
 opt-level = 3
+
+# Formula layout and glyph outlines run in background tasks; keep previews fast.
+[profile.dev.package.latex-rust]
+opt-level = 3

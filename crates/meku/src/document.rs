@@ -153,6 +153,7 @@ pub(crate) struct DocModel {
     pub hl: Rc<RowSpans>,
     /// Standalone-image source per row (computed once per version).
     pub images: Rc<Vec<Option<Vec<ImageInfo>>>>,
+    pub math: Rc<Vec<meku_markdown::math::Formula>>,
     /// Word count of the note (status bar).
     pub words: usize,
     /// Document-wide destinations when reference definitions are present.
@@ -162,12 +163,13 @@ pub(crate) struct DocModel {
 }
 
 /// Bit set of the settings that change how a note's rows are built, so a
-/// model is rebuilt when one flips: 1 tables, 2 callouts, 4 images.
+/// model is rebuilt when one flips: 1 tables, 2 callouts, 4 images, 8 math.
 pub(crate) fn model_opts(cx: &App) -> u8 {
     let c = crate::theme::cfg(cx);
     u8::from(c.bool("render_tables"))
         | u8::from(c.bool("render_callouts")) << 1
         | u8::from(c.bool("render_images")) << 2
+        | u8::from(c.bool("render_latex")) << 3
 }
 
 /// What a rendered row exposes for hit testing: its text layout and the
@@ -183,9 +185,54 @@ pub(crate) struct RowView {
     /// Set once the row has been laid out and painted. `TextLayout` panics
     /// when queried before that, and rows are registered while being built.
     painted: Rc<Cell<bool>>,
+    fragments: Vec<InlinePart>,
+}
+
+enum InlinePart {
+    Text(TextLayout, usize),
+    Formula(Rc<Cell<Bounds<Pixels>>>, usize),
 }
 
 impl RowView {
+    pub(crate) fn bounds(&self) -> Bounds<Pixels> {
+        let Some(first) = self.fragments.first() else {
+            return self.layout.bounds();
+        };
+        let bounds = |part: &InlinePart| match part {
+            InlinePart::Text(layout, _) => layout.bounds(),
+            InlinePart::Formula(bounds, _) => bounds.get(),
+        };
+        self.fragments
+            .iter()
+            .skip(1)
+            .fold(bounds(first), |all, part| all.union(&bounds(part)))
+    }
+
+    fn source(&self, pos: Point<Pixels>) -> usize {
+        for part in &self.fragments {
+            match part {
+                InlinePart::Text(layout, start) if layout.bounds().contains(&pos) => {
+                    let index = match layout.index_for_position(pos) {
+                        Ok(i) | Err(i) => i,
+                    };
+                    return self.display.to_src(start + index);
+                }
+                InlinePart::Formula(bounds, source) if bounds.get().contains(&pos) => {
+                    return *source;
+                }
+                _ => {}
+            }
+        }
+        if !self.fragments.is_empty() {
+            return self.display.to_src(0);
+        }
+        let idx = match self.layout.index_for_position(pos) {
+            Ok(i) | Err(i) => i,
+        };
+        self.fixed_source
+            .unwrap_or_else(|| self.display.to_src(idx))
+    }
+
     /// Whether the layout may be queried (it has been measured and painted).
     pub(crate) fn is_painted(&self) -> bool {
         self.painted.get()
@@ -203,13 +250,19 @@ impl MekuShell {
             || self.lightbox.is_some()
             || self.settings.is_some()
             || self.update_open
+            || self.latex_maker.is_some()
+            || self.latex_request.is_some()
     }
 
     /// A dialog that owns the keyboard: the shell's own shortcuts (save, new
     /// tab, caret movement, ...) stay silent behind it. The naming dialog keeps
     /// its old behaviour.
     pub(crate) fn blocks_shortcuts(&self) -> bool {
-        self.pending_delete.is_some() || self.palette_open() || self.update_open
+        self.pending_delete.is_some()
+            || self.palette_open()
+            || self.update_open
+            || self.latex_maker.is_some()
+            || self.latex_request.is_some()
     }
 
     /// Relative path of the note shown by the active tab, when it has a buffer.
@@ -255,6 +308,9 @@ impl MekuShell {
             if !c.bool("render_callouts") {
                 row.callout = None;
             }
+            if !c.bool("render_latex") {
+                row.math.clear();
+            }
         }
         let rows = Rc::new(built);
         let hl = Self::colored_rows(&text, &rows);
@@ -281,6 +337,16 @@ impl MekuShell {
             Vec::new()
         });
         let model = DocModel {
+            math: Rc::new(
+                rows.iter()
+                    .flat_map(|r| {
+                        r.math.iter().filter(move |m| {
+                            r.src.start <= m.source.start && m.source.start <= r.src.end
+                        })
+                    })
+                    .cloned()
+                    .collect(),
+            ),
             links,
             version,
             text,
@@ -359,6 +425,8 @@ impl MekuShell {
         };
         let mode = self.tab_mode();
         let images = model.images.clone();
+        let math = model.math.clone();
+        let math_cache = self.latex_cache.clone();
         let (caret, selection) = {
             let b = buffer.read(cx);
             (b.caret(), b.selection())
@@ -416,6 +484,7 @@ impl MekuShell {
             .filter(|(_, at)| at.elapsed() < std::time::Duration::from_millis(1500))
             .map(|(i, _)| i);
         let version = model.version;
+        let opts = model.opts;
         let col_width = wrap_cell.get();
         let hover_link = self.hover_link;
         let find_all: Rc<Vec<(Range<usize>, bool)>> = Rc::new(self.find_highlights(rel));
@@ -429,7 +498,25 @@ impl MekuShell {
         let list_body = list(self.doc_list.clone(), move |ix, window, cx| {
             let row = &rows[ix];
             let is_caret_row = mode != Mode::Read && ix == active && !title_has_focus;
-            let reveal = row_is_revealed_with(reveal_pref, mode, row, ix, active, &selection);
+            let mut reveal = row_is_revealed_with(reveal_pref, mode, row, ix, active, &selection);
+            let lo = math.partition_point(|m| m.source.end <= row.src.start);
+            let hi = lo + math[lo..].partition_point(|m| m.source.start <= row.src.end);
+            let row_math: Vec<_> = math[lo..hi].iter().collect();
+            let math_revealed = mode == Mode::Edit
+                || mode != Mode::Read
+                    && row_math.iter().any(|m| {
+                        !m.display && ix == active
+                            || m.source.start <= caret && caret <= m.source.end
+                            || selection.start < m.source.end && selection.end > m.source.start
+                    });
+            if !row_math.is_empty() && math_revealed {
+                reveal = true;
+            }
+            let math_plan = if !reveal && opts & 8 != 0 {
+                row_math
+            } else {
+                Vec::new()
+            };
             let base = window.text_style().font_size.to_pixels(window.rem_size());
             let el = row_element(
                 ix,
@@ -444,6 +531,8 @@ impl MekuShell {
                 },
                 hls[ix].clone(),
                 images[ix].clone(),
+                &math_plan,
+                &math_cache,
                 hover_link == Some(ix),
                 {
                     let lo = find_all.partition_point(|(r, _)| r.end <= row.src.start);
@@ -514,7 +603,7 @@ impl MekuShell {
                             .get(ix)
                             .and_then(|v| v.as_ref())
                             .filter(|v| v.is_painted())
-                            .is_none_or(|v| ev.position.y > v.layout.bounds().bottom());
+                            .is_none_or(|v| ev.position.y > v.bounds().bottom());
                     if below {
                         view.doc_click_below(cx);
                     } else {
@@ -628,13 +717,7 @@ impl MekuShell {
         if let Some(Some(view)) = views.get(ix)
             && view.is_painted()
         {
-            let idx = match view.layout.index_for_position(pos) {
-                Ok(i) | Err(i) => i,
-            };
-            return Some(
-                view.fixed_source
-                    .unwrap_or_else(|| view.display.to_src(idx)),
-            );
+            return Some(view.source(pos));
         }
         let rel = self.doc_rel()?;
         let model = self.doc_models.get(&rel)?;
@@ -648,15 +731,7 @@ impl MekuShell {
             .iter()
             .flatten()
             .filter(|v| v.is_painted())
-            .find_map(|view| {
-                view.layout.bounds().contains(&pos).then(|| {
-                    let idx = match view.layout.index_for_position(pos) {
-                        Ok(i) | Err(i) => i,
-                    };
-                    view.fixed_source
-                        .unwrap_or_else(|| view.display.to_src(idx))
-                })
-            })
+            .find_map(|view| view.bounds().contains(&pos).then(|| view.source(pos)))
     }
 
     /// A press below all the text: focus the note and put the caret at the end
@@ -701,7 +776,7 @@ impl MekuShell {
         if let Some(Some(view)) = self.doc_views.borrow().get(ix)
             && view.is_painted()
             && view.has_checkbox
-            && pos.x < view.layout.bounds().left()
+            && pos.x < view.bounds().left()
         {
             return; // the checkbox control handles this press
         }
@@ -843,7 +918,7 @@ impl MekuShell {
         let views = self.doc_views.borrow();
         if let Some(Some(view)) = views.get(ix)
             && view.is_painted()
-            && !view.layout.bounds().contains(&pos)
+            && !view.bounds().contains(&pos)
         {
             return None;
         }
@@ -2271,7 +2346,8 @@ pub(crate) fn row_is_revealed_with(
             let structural = matches!(
                 row.kind,
                 RowKind::Heading(_) | RowKind::Table | RowKind::Rule
-            ) || row.fence.is_some();
+            ) || row.fence.is_some()
+                || !row.math.is_empty();
             let selected = selected && reveal != Reveal::Never;
             selected || (ix == caret_row && (structural || reveal == Reveal::CaretLine))
         }
@@ -2609,6 +2685,8 @@ fn row_element(
     selection: Option<Range<usize>>,
     colored: RowColors,
     image: Option<Vec<ImageInfo>>,
+    math: &[&meku_markdown::math::Formula],
+    math_cache: &Entity<crate::latex::Cache>,
     pointer: bool,
     find_hits: &[(Range<usize>, bool)],
     col_width: Pixels,
@@ -2669,6 +2747,54 @@ fn row_element(
     } else {
         row_div.cursor_text()
     };
+
+    if let Some(formula) = math.iter().find(|m| m.display) {
+        if let Some(slot) = views.borrow_mut().get_mut(ix) {
+            *slot = None;
+        }
+        if formula.source.start > row.src.end {
+            return row_div.into_any_element();
+        }
+        let first = row.src.start <= formula.source.start;
+        if !first {
+            return row_div.h(px(0.)).into_any_element();
+        }
+        let prepared = math_cache.update(cx, |cache, cx| {
+            cache.request(&text[formula.body.clone()], true, cx.theme().foreground, cx)
+        });
+        let content = match prepared {
+            crate::latex::Prepared::Ready(image) => {
+                crate::latex::picture(&image, base_font * 1.2, col_width.max(px(80.)))
+            }
+            crate::latex::Prepared::Pending => div()
+                .text_color(cx.theme().muted_foreground)
+                .child(text[formula.source.clone()].to_string())
+                .into_any_element(),
+            crate::latex::Prepared::Error(error) => v_flex()
+                .gap_1()
+                .child(text[formula.source.clone()].to_string())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("LaTeX: {error}")),
+                )
+                .into_any_element(),
+        };
+        return row_div
+            .child(
+                div()
+                    .id(("latex-block", ix))
+                    .test_support()
+                    .w_full()
+                    .py_3()
+                    .flex()
+                    .justify_center()
+                    .overflow_hidden()
+                    .child(content),
+            )
+            .into_any_element();
+    }
 
     // Rendered images keep stable insertion lanes above and below the frame.
     // Clicking a lane places a visible text caret without opening the picture.
@@ -2731,6 +2857,7 @@ fn row_element(
                     fixed_source: Some(at),
                     has_checkbox: false,
                     painted: painted.clone(),
+                    fragments: Vec::new(),
                 });
             }
             let click_shell = shell.clone();
@@ -2903,6 +3030,14 @@ fn row_element(
     let display_empty = display.text.is_empty();
     // Kept for caret shaping below, once this row's padding is known.
     let caret_shape = caret_disp.map(|index| (display.text.clone(), runs.clone(), index));
+    let (inline, fragments) = if !math.is_empty() {
+        let (element, fragments) = inline_math_element(
+            &display, &runs, math, text, math_cache, font_size, col_width, cx,
+        );
+        (Some(element), fragments)
+    } else {
+        (None, Vec::new())
+    };
     let styled = StyledText::new(display.text.clone()).with_runs(runs);
     let layout = styled.layout().clone();
     let painted = Rc::new(Cell::new(false));
@@ -2913,6 +3048,7 @@ fn row_element(
             fixed_source: None,
             has_checkbox: !reveal && row.task().is_some(),
             painted: painted.clone(),
+            fragments,
         });
     }
 
@@ -3055,17 +3191,19 @@ fn row_element(
     // A title-less callout shows its default title instead of empty text.
     let title_less = callout.is_some_and(|c| c.role == CalloutRole::Title) && display_empty;
     if !title_less {
-        el = el.child(styled).child(
-            canvas(
-                {
-                    let painted = painted.clone();
-                    move |_, _, _| painted.set(true)
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .size_0(),
-        );
+        el = el
+            .child(inline.unwrap_or_else(|| styled.into_any_element()))
+            .child(
+                canvas(
+                    {
+                        let painted = painted.clone();
+                        move |_, _, _| painted.set(true)
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0(),
+            );
     }
     let right_pad = if row.kind == RowKind::Code {
         px(14.)
@@ -3114,6 +3252,94 @@ fn row_element(
         return crate::theme::fade_from(el, ("row-reveal", ix), 120, 0.6, 0.0, cx);
     }
     el.into_any_element()
+}
+
+/// Only rows with inline formulas use this flow. Each text fragment retains
+/// its original text runs and source mapping, including links and highlights.
+#[allow(clippy::too_many_arguments)]
+fn inline_math_element(
+    display: &Display,
+    runs: &[TextRun],
+    math: &[&meku_markdown::math::Formula],
+    text: &str,
+    cache: &Entity<crate::latex::Cache>,
+    font: Pixels,
+    width: Pixels,
+    cx: &mut App,
+) -> (AnyElement, Vec<InlinePart>) {
+    let mut flow = h_flex().w_full().flex_wrap().items_center();
+    let mut fragments = Vec::new();
+    let mut at = 0;
+    let mut children = Vec::new();
+    let add_text =
+        |range: Range<usize>, children: &mut Vec<AnyElement>, fragments: &mut Vec<InlinePart>| {
+            let mut offset = range.start;
+            for word in display.text[range].split_inclusive(char::is_whitespace) {
+                let end = offset + word.len();
+                let mut run_start = 0;
+                let word_runs = runs
+                    .iter()
+                    .filter_map(|run| {
+                        let start = run_start;
+                        run_start += run.len;
+                        let len = run_start.min(end).saturating_sub(start.max(offset));
+                        (len > 0).then(|| {
+                            let mut run = run.clone();
+                            run.len = len;
+                            run
+                        })
+                    })
+                    .collect();
+                let styled = StyledText::new(word.to_string()).with_runs(word_runs);
+                fragments.push(InlinePart::Text(styled.layout().clone(), offset));
+                children.push(
+                    div()
+                        .flex_none()
+                        .max_w_full()
+                        .child(styled)
+                        .into_any_element(),
+                );
+                offset = end;
+            }
+        };
+    for formula in math {
+        let start = display.to_disp(formula.source.start);
+        let end = display.to_disp(formula.source.end);
+        if start < at || end > display.text.len() {
+            continue;
+        }
+        add_text(at..start, &mut children, &mut fragments);
+        let prepared = cache.update(cx, |cache, cx| {
+            cache.request(
+                &text[formula.body.clone()],
+                false,
+                cx.theme().foreground,
+                cx,
+            )
+        });
+        if let crate::latex::Prepared::Ready(image) = prepared {
+            let bounds = Rc::new(Cell::new(Bounds::default()));
+            fragments.push(InlinePart::Formula(bounds.clone(), formula.source.start));
+            children.push(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(crate::latex::picture(&image, font, width.max(px(80.))))
+                    .child(
+                        canvas(move |value, _, _| bounds.set(value), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            add_text(start..end, &mut children, &mut fragments);
+        }
+        at = end;
+    }
+    add_text(at..display.text.len(), &mut children, &mut fragments);
+    flow = flow.children(children);
+    (flow.into_any_element(), fragments)
 }
 
 /// Frame size for an image: its natural (or `|width`-hinted) size, never wider

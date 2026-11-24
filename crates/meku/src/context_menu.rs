@@ -50,6 +50,7 @@ struct Ctx {
     selection: bool,
     link: Option<LinkHit>,
     code: Option<String>,
+    formula: Option<Range<usize>>,
 }
 
 #[derive(Clone)]
@@ -141,6 +142,13 @@ fn insert_items(menu: PopupMenu, s: &Entity<MekuShell>, ro: bool) -> PopupMenu {
                 view.insert_block(label, cx)
             }))
         })
+        .item(run(s, "LaTeX maker…", ro, |view, _, cx| {
+            if let Some(rel) = view.doc_rel() {
+                let target = view.buffers[&rel].read(cx).selection();
+                view.latex_request = Some((rel, target));
+                cx.notify();
+            }
+        }))
 }
 
 fn copy_text(text: String) -> impl Fn(&mut MekuShell, &mut Window, &mut Context<MekuShell>) {
@@ -179,6 +187,17 @@ fn text_menu(
             }));
         }
         menu = menu.separator();
+    }
+    if let Some(range) = &ctx.formula {
+        let range = range.clone();
+        menu = menu
+            .item(run(s, "Edit equation…", ro, move |view, _, cx| {
+                if let Some(rel) = view.doc_rel() {
+                    view.latex_request = Some((rel, range.clone()));
+                    cx.notify();
+                }
+            }))
+            .separator();
     }
     if let Some(code) = &ctx.code {
         menu = menu
@@ -413,6 +432,7 @@ impl MekuShell {
             selection: false,
             link: None,
             code: None,
+            formula: None,
         };
         if let Target::Text(ix) = &target {
             if let Some(ix) = *ix
@@ -433,7 +453,7 @@ impl MekuShell {
                         .get(ix)
                         .and_then(|v| v.as_ref())
                         .filter(|v| v.is_painted())
-                        .is_none_or(|v| v.layout.bounds().contains(&pos));
+                        .is_none_or(|v| v.bounds().contains(&pos));
                     if row.kind != RowKind::Code && over_text {
                         let line = &model.text[row.src.clone()];
                         ctx.link = model
@@ -460,6 +480,11 @@ impl MekuShell {
                             });
                     }
                     ctx.code = code_block_text(&model.rows, &model.text, ix);
+                    ctx.formula = model
+                        .math
+                        .iter()
+                        .find(|m| m.source.contains(&src))
+                        .map(|m| m.source.clone());
                 }
             }
             ctx.selection = !buffer.read(cx).selection().is_empty();

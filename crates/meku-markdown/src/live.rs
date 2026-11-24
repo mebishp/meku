@@ -317,6 +317,8 @@ pub struct Row {
     /// Byte range of the line content, excluding the `\n` terminator.
     pub src: Range<usize>,
     pub kind: RowKind,
+    /// Closed math touching this row, in document byte offsets.
+    pub math: Vec<crate::math::Formula>,
     /// Number of `>` markers (0 when not quoted).
     pub quote_depth: u8,
     /// Nesting level of a list item, from its leading indentation (two spaces per level).
@@ -692,7 +694,21 @@ pub fn title_to_stem(title: &str) -> Option<String> {
 
 /// Build one row per `\n`-separated line. An empty text yields one blank row.
 pub fn build_rows(text: &str) -> Vec<Row> {
-    build_window(text, &mut Vec::new())
+    build_math_window(text, &mut Vec::new())
+}
+
+fn build_math_window(text: &str, levels: &mut Vec<usize>) -> Vec<Row> {
+    let math = crate::math::formulas(text);
+    if math.is_empty() {
+        return build_window(text, levels);
+    }
+    let mut rows = build_window(&crate::math::masked(text, &math), levels);
+    for row in &mut rows {
+        let lo = math.partition_point(|m| m.source.end <= row.src.start);
+        let hi = lo + math[lo..].partition_point(|m| m.source.start <= row.src.end);
+        row.math = math[lo..hi].to_vec();
+    }
+    rows
 }
 
 /// Rows for `text` given the list levels open before its first line; `levels`
@@ -754,6 +770,10 @@ fn shift_row(row: &mut Row, bytes: isize, rows: isize) {
     let by = |x: usize, d: isize| x.wrapping_add_signed(d);
     let range = |r: &mut Range<usize>| *r = by(r.start, bytes)..by(r.end, bytes);
     range(&mut row.src);
+    for formula in &mut row.math {
+        range(&mut formula.source);
+        range(&mut formula.body);
+    }
     for run in &mut row.runs {
         range(&mut run.src);
     }
@@ -873,6 +893,19 @@ pub fn rebuild_rows(old_text: &str, old_rows: &[Row], new_text: &str) -> Option<
         new_text.get(old_start..new_end)?,
     );
 
+    // Delimiter edits may pair with a distant dollar; body/prose edits keep
+    // the existing block boundary. Never reparse only half a display block.
+    let math_in_window = old_rows[a..b].iter().flat_map(|r| &r.math);
+    if math_in_window
+        .clone()
+        .any(|m| m.source.start < old_start || m.source.end > old_end)
+        || old_text[p..q].contains('$')
+        || new_text[p..q.checked_add_signed(delta)?].contains('$')
+        || (old_window.contains('$') && math_in_window.count() == 0)
+    {
+        return None;
+    }
+
     if window_is_context_dependent(old_window)
         || window_is_context_dependent(new_window)
         || parses_across_blocks(old_text)
@@ -908,7 +941,7 @@ pub fn rebuild_rows(old_text: &str, old_rows: &[Row], new_text: &str) -> Option<
     let mut old_after = before.clone();
     replay_levels(&mut old_after, old_text, &old_rows[a..b])?;
     let mut levels = before;
-    let mut fresh = build_window(new_window, &mut levels);
+    let mut fresh = build_math_window(new_window, &mut levels);
     if levels != old_after {
         return None;
     }
@@ -1027,6 +1060,7 @@ fn classify(
         return Row {
             src,
             kind: RowKind::Blank,
+            math: Vec::new(),
             quote_depth: 0,
             list_depth: 0,
             runs: Vec::new(),
@@ -1152,6 +1186,7 @@ fn classify(
     Row {
         src,
         kind,
+        math: Vec::new(),
         quote_depth,
         list_depth,
         runs,
@@ -1180,6 +1215,7 @@ fn raw_row(src: Range<usize>, kind: RowKind) -> Row {
     Row {
         src,
         kind,
+        math: Vec::new(),
         quote_depth: 0,
         list_depth: 0,
         runs,

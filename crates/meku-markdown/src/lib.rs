@@ -90,6 +90,9 @@ pub mod live;
 /// Fenced-code syntax highlighting into [`crate::highlight::Tok`] spans.
 pub mod highlight;
 
+/// Delimited math, isolated from Markdown and code.
+pub mod math;
+
 pub fn parser_options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
 }

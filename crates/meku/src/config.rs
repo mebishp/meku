@@ -347,6 +347,14 @@ pub const DEFS: &[Def] = &[
     ),
     // -- Markdown
     def(
+        "render_latex",
+        Section::Markdown,
+        "Render LaTeX equations",
+        "Render $…$ inline and $$…$$ blocks. Off shows their source text.",
+        Kind::Bool,
+        Dv::B(true),
+    ),
+    def(
         "render_tables",
         Section::Markdown,
         "Render tables as grids",

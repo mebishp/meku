@@ -31,6 +31,8 @@ pub(crate) const ITEMS: &[(&str, &str, &str, usize)] = &[
     ("Image", "![]()", "![](url)", 6),
     ("Bold", "**", "****", 2),
     ("Inline code", "`", "``", 1),
+    ("LaTeX", "$$ equation", "$$\n\n$$\n", 4),
+    ("LaTeX maker", "Templates + preview", "", 0),
 ];
 
 /// Slash menu state: the `/` offset and the highlighted row.
@@ -145,12 +147,35 @@ impl MekuShell {
             return;
         };
         let (_, _, snippet, back) = ITEMS[item];
+        let mut snippet = snippet.to_string();
+        let mut back = back;
         let Some(rel) = self.doc_rel() else {
             return;
         };
+        if ITEMS[item].0 == "LaTeX maker" {
+            let Some(buffer) = self.buffers.get(&rel) else {
+                return;
+            };
+            self.latex_request = Some((rel, state.start..buffer.read(cx).caret()));
+            self.slash_dismissed = Some(state.start);
+            self.slash = None;
+            cx.notify();
+            return;
+        }
         if let Some(buffer) = self.buffers.get(&rel).cloned() {
             let end = buffer.read(cx).caret();
-            buffer.update(cx, |b, _| b.insert_snippet(state.start..end, snippet, back));
+            if ITEMS[item].0 == "LaTeX" {
+                snippet = crate::latex::snippet(
+                    &buffer.read(cx).text_string(),
+                    state.start..end,
+                    "",
+                    true,
+                );
+                back = snippet.len() - (snippet.find("$$\n").unwrap_or(0) + 3);
+            }
+            buffer.update(cx, |b, _| {
+                b.insert_snippet(state.start..end, &snippet, back)
+            });
         }
         self.slash = None;
         self.slash_dismissed = None;
@@ -176,8 +201,9 @@ pub(crate) fn menu_element(view: &SlashView, shell: &Entity<MekuShell>, cx: &App
     let rows: Vec<AnyElement> = view
         .items
         .iter()
-        .take(8)
         .enumerate()
+        .skip(view.selected.saturating_sub(7))
+        .take(8)
         .map(|(i, (label, hint))| {
             let shell = shell.clone();
             let selected = i == view.selected;

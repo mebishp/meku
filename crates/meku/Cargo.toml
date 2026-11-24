@@ -20,6 +20,8 @@ notify = { workspace = true }
 rfd = "0.17"
 regex = { workspace = true }
 imagesize = "0.15"
+# Latest compatible with the workspace Rust 1.92 floor (3.x requires 1.99).
+latex-rust = "=2.1.1"
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 walkdir = { workspace = true }

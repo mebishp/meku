@@ -11,6 +11,7 @@ mod document;
 mod explorer;
 mod find;
 mod icons;
+mod latex;
 mod lightbox;
 mod palette;
 mod settings_page;
@@ -258,6 +259,9 @@ pub struct MekuShell {
     outline_open: bool,
     palette: Option<palette::PaletteState>,
     slash: Option<slash::SlashState>,
+    latex_cache: Entity<latex::Cache>,
+    latex_maker: Option<latex::Maker>,
+    latex_request: Option<(PathBuf, std::ops::Range<usize>)>,
     /// `/` offset whose menu was closed with Esc.
     slash_dismissed: Option<usize>,
     find: Option<find::FindState>,
@@ -294,6 +298,8 @@ pub struct MekuShell {
 
 impl MekuShell {
     fn new(cx: &mut Context<Self>) -> Self {
+        let latex_cache = cx.new(|_| latex::Cache::default());
+        cx.observe(&latex_cache, |_, _, cx| cx.notify()).detach();
         let this = Self {
             focus_handle: cx.focus_handle(),
             show_sidebar: true,
@@ -345,6 +351,9 @@ impl MekuShell {
             outline_open: true,
             palette: None,
             slash: None,
+            latex_cache,
+            latex_maker: None,
+            latex_request: None,
             slash_dismissed: None,
             find: None,
             find_request: None,
@@ -1977,6 +1986,9 @@ impl MekuShell {
             cx.notify();
             return;
         }
+        if self.close_latex_maker(window, cx) {
+            return;
+        }
         if self.close_lightbox(cx) {
             return;
         }
@@ -2556,10 +2568,13 @@ impl Render for MekuShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_active_loaded(cx);
         self.evict_pictures(window, cx);
+        self.latex_cache
+            .update(cx, |cache, cx| cache.evict_images(window, cx));
         self.ensure_naming_input(window, cx);
         self.ensure_title_input(window, cx);
         self.ensure_palette(window, cx);
         self.ensure_find(window, cx);
+        self.ensure_latex_maker(window, cx);
         if let Some(tab) = self.settings_request.take() {
             self.open_settings(Some(tab), window, cx);
         }
@@ -2721,6 +2736,9 @@ impl Render for MekuShell {
             ));
         } else if let Some(palette) = self.render_palette(cx) {
             root = root.child(palette);
+        }
+        if let Some(maker) = self.render_latex_maker(window, cx) {
+            root = root.child(maker);
         }
         if let Some(view) = self.render_lightbox(window, cx) {
             root = root.child(view);
@@ -5249,6 +5267,10 @@ mod ui_tests {
         for (source, expected) in [
             ("intro\n[web](https://example.com)\n", "https://example.com"),
             (
+                "intro\n[web](https://example.com) beside $x^2$\n",
+                "https://example.com",
+            ),
+            (
                 "intro\nhttps://example.org/path\n",
                 "https://example.org/path",
             ),
@@ -5981,6 +6003,146 @@ mod ui_tests {
             !cx.update(|cx| view3.read_with(cx, |s, _| s.slash.is_some())),
             "a/ is not a command"
         );
+    }
+
+    #[test]
+    fn latex_slash_template_maker_cancel_insert_and_undo() {
+        run_ui_test("latex_maker", latex_maker_body);
+    }
+
+    fn latex_maker_body(cx: &mut TestAppContext) {
+        let (view, window, _dir) = open_note_in(cx, 1000., 800., "before\n\n");
+        let rel = PathBuf::from("doc.md");
+        focus_doc_for(cx, &view, window);
+        move_doc_caret(cx, &view, 8);
+        step(cx, window, |w, cx| w.input("/latex", cx));
+        step(cx, window, |w, cx| w.press("enter", cx));
+        assert_eq!(buffer_text(cx, &view, &rel).0, "before\n\n$$\n\n$$\n");
+        assert_eq!(doc_caret(cx, &view, &rel), 11, "caret inside equation");
+        step(cx, window, |w, cx| w.press("ctrl-z", cx));
+        assert_eq!(buffer_text(cx, &view, &rel).0, "before\n\n/latex");
+        step(cx, window, |w, cx| w.press("end", cx));
+        step(cx, window, |w, cx| w.press("down", cx));
+        step(cx, window, |w, cx| w.press("enter", cx));
+        step(cx, window, |_, _| {});
+        assert!(cx.update(|cx| view.read(cx).latex_maker.is_some()));
+        step(cx, window, |w, cx| w.press("escape", cx));
+        assert!(cx.update(|cx| view.read(cx).latex_maker.is_none()));
+        assert_eq!(
+            buffer_text(cx, &view, &rel).0,
+            "before\n\n/latex",
+            "cancel makes no edit"
+        );
+        // Reopen through a fresh trigger and insert a template. Input focus
+        // and background preview must never edit the note behind the dialog.
+        step(cx, window, |w, cx| w.press("ctrl-end", cx));
+        step(cx, window, |w, cx| w.input("x", cx));
+        step(cx, window, |w, cx| w.press("backspace", cx));
+        cx.update(|cx| {
+            view.update(cx, |s, cx| {
+                s.slash_dismissed = None;
+                s.update_slash(false, cx);
+            })
+        });
+        step(cx, window, |w, cx| w.press("down", cx));
+        step(cx, window, |w, cx| w.press("enter", cx));
+        step(cx, window, |_, _| {});
+        step(cx, window, |w, cx| w.click(("latex-template", 0usize), cx));
+        cx.run_until_parked();
+        step(cx, window, |_, _| {});
+        assert_eq!(buffer_text(cx, &view, &rel).0, "before\n\n/latex");
+        step(cx, window, |w, cx| w.click("latex-insert", cx));
+        assert_eq!(
+            buffer_text(cx, &view, &rel).0,
+            "before\n\n$$\n\\frac{a}{b}\n$$\n"
+        );
+        assert!(cx.update(|cx| view.read(cx).latex_maker.is_none()));
+        step(cx, window, |w, cx| w.press("ctrl-z", cx));
+        assert_eq!(
+            buffer_text(cx, &view, &rel).0,
+            "before\n\n/latex",
+            "insertion is one undo step"
+        );
+    }
+
+    #[test]
+    fn latex_maker_edits_existing_inline_equations_from_the_keyboard() {
+        run_ui_test("latex_edit_inline", latex_edit_inline_body);
+    }
+
+    fn latex_edit_inline_body(cx: &mut TestAppContext) {
+        let (view, window, _dir) = open_note_in(cx, 800., 600., "a $x^2$ b");
+        let rel = PathBuf::from("doc.md");
+        cx.update(|cx| {
+            view.update(cx, |s, cx| {
+                s.latex_request = Some((PathBuf::from("doc.md"), 2..7));
+                cx.notify();
+            })
+        });
+        step(cx, window, |_, _| {});
+        assert_eq!(
+            cx.update(|cx| view.read_with(cx, |s, cx| s
+                .latex_maker
+                .as_ref()
+                .unwrap()
+                .input
+                .read(cx)
+                .value()
+                .to_string())),
+            "x^2"
+        );
+        step(cx, window, |w, cx| w.press("ctrl-a", cx));
+        step(cx, window, |w, cx| w.input("y_1", cx));
+        step(cx, window, |_, _| {});
+        cx.run_until_parked();
+        step(cx, window, |_, _| {});
+        step(cx, window, |w, cx| w.press("ctrl-enter", cx));
+        assert_eq!(buffer_text(cx, &view, &rel).0, "a $y_1$ b");
+        step(cx, window, |w, cx| w.press("ctrl-z", cx));
+        assert_eq!(buffer_text(cx, &view, &rel).0, "a $x^2$ b");
+    }
+
+    #[test]
+    fn latex_keeps_markdown_controls_and_source_mode() {
+        run_ui_test("latex_isolation", latex_isolation_body);
+    }
+
+    fn latex_isolation_body(cx: &mut TestAppContext) {
+        let text = "# Heading\n\nText **bold** $x^2$ and [link](https://example.com).\n\n$$\n\\frac{a_b}{c} + |x|\n$$\n\n- [ ] Task $y$\n\n```rust\nlet price = \"$x$\";\n```\n\nend\n";
+        let (view, window, _dir) = open_note_in(cx, 1200., 950., text);
+        focus_doc_for(cx, &view, window);
+        move_doc_caret(cx, &view, text.len());
+        cx.run_until_parked();
+        step(cx, window, |_, _| {});
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("latex-block", 4usize)).is_some());
+            assert!(
+                w.try_find(("task-box", 8usize)).is_some(),
+                "tasks remain interactive"
+            );
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.update(cx, |s, cx| {
+                let model = s.doc_model(&PathBuf::from("doc.md"), cx).unwrap();
+                assert_eq!(model.math.len(), 3, "code never becomes math");
+                assert_eq!(model.rows[0].kind, meku_markdown::live::RowKind::Heading(1));
+                assert_eq!(model.rows[11].kind, meku_markdown::live::RowKind::Code);
+                s.tabs[s.active_tab].mode = Mode::Edit;
+                cx.notify();
+            })
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(
+                w.try_find(("latex-block", 4usize)).is_none(),
+                "Edit mode shows source"
+            );
+        })
+        .unwrap();
+        assert_eq!(buffer_text(cx, &view, &PathBuf::from("doc.md")).0, text);
     }
 
     #[test]
@@ -7090,6 +7252,32 @@ mod ui_tests {
                 format!("Line {i} with **bold** and `code` and a [link](x)\n{sep}")
             })
             .collect();
+        perf_typing_text(cx, text);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_typing_in_a_10k_line_math_note() {
+        run_ui_test("perf_typing_math", perf_typing_math_body);
+    }
+
+    fn perf_typing_math_body(cx: &mut TestAppContext) {
+        let text: String = (0..10_000)
+            .map(|i| {
+                if i % 300 == 299 {
+                    "$$\nx^2 + y^2 = z^2\n$$\n\n".to_string()
+                } else {
+                    format!(
+                        "Line {i} with **bold** and `code` and a [link](x)\n{}",
+                        if i % 3 == 2 { "\n" } else { "" }
+                    )
+                }
+            })
+            .collect();
+        perf_typing_text(cx, text);
+    }
+
+    fn perf_typing_text(cx: &mut TestAppContext, text: String) {
         let (view, window, _dir) = open_note_in(cx, 1200.0, 800.0, &text);
         focus_doc_for(cx, &view, window);
         move_doc_caret(cx, &view, 5000);
