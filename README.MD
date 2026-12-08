@@ -190,3 +190,8 @@ into `dist/`. `tools/demo/` has the scripts that recorded the clips above.
 Apache License 2.0, see [LICENSE](LICENSE). The icons come from
 [Iconoir](https://iconoir.com) and keep their own license, included in
 [`crates/meku/assets/icons`](crates/meku/assets/icons).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and pull
+request guidelines.
